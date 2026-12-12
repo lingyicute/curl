@@ -362,6 +362,8 @@
       user-select: none;
       -webkit-user-select: none;
       outline-offset: 5px;
+      /* 把重绘/布局限制在舞台内部，不牵连页面其余部分。 */
+      contain: layout style paint;
     }
     .stage-shell::after {
       content: "";
@@ -473,6 +475,7 @@
       width: 9px;
       height: 9px;
       pointer-events: none;
+      will-change: transform, opacity;
       background: var(--particle-color, var(--primary));
       clip-path: polygon(50% 0, 62% 36%, 100% 50%, 62% 64%, 50% 100%, 38% 64%, 0 50%, 38% 36%);
       animation: particleFly .65s var(--ease) forwards;
@@ -949,6 +952,14 @@
       const cam = { x: W / 2, y: -GROUND_MARGIN, zoom: 1 };
       const view = { cssW: 0, cssH: 0, hh: 600, dpr: 1 };
       const pal = { h: 268, s: 74, dark: true };
+      let needsDraw = true;    // 暂停时画面冻结，仅在被标记为“脏”时补画一帧
+      let camSettled = false;  // 镜头与天空是否已收敛（收敛后可降帧）
+      let lastDraw = 0;
+      const markDirty = () => { needsDraw = true; };
+      const colorCache = new Map();   // 方块颜色字符串缓存（随配色变化清空）
+      let boundsCache = { blocks: null, n: 0, minL: 0, maxR: 0 };
+      const skyCache = { key: '', sky: null, halo: null, sun: '', bx: 0, by: 0 };
+      const labelCache = { key: '', width: 0 };
       let actionToken = 0;
       let finishTimer = 0;
       let toastTimer = 0;
@@ -967,7 +978,7 @@
       const SFX_VOLUME_SCALE = 2.4;
       const motionQuery = typeof matchMedia === 'function' ? matchMedia('(prefers-reduced-motion: reduce)') : { matches: false };
       const stars = Array.from({ length: 64 }, (_, i) => ({ x: hash(i * 3 + 1), y: hash(i * 3 + 2), r: .5 + hash(i * 3 + 3) * 1.3, tw: .6 + hash(i * 7) * 2 }));
-      const ctx = els.canvas.getContext('2d');
+      const ctx = els.canvas.getContext('2d', { alpha: false });
 
       function hash(i) { const s = Math.sin(i * 127.1 + 311.7) * 43758.5453; return s - Math.floor(s); }
       const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
@@ -1026,6 +1037,8 @@
         pal.h = parseFloat(style.getPropertyValue('--accent-h')) || 268;
         pal.s = parseFloat(style.getPropertyValue('--accent-s')) || 74;
         pal.dark = els.root.dataset.theme === 'dark';
+        colorCache.clear(); skyCache.key = '';
+        markDirty();
       }
 
       // ===== 事件 =====
@@ -1135,9 +1148,11 @@
         document.addEventListener('visibilitychange', () => { if (document.hidden && !state.over && !state.paused) setPaused(true); });
         window.addEventListener('pagehide', () => saveGame());
 
-        if (typeof ResizeObserver === 'function') new ResizeObserver(resizeCanvas).observe(els.stage);
+        if (typeof ResizeObserver === 'function') new ResizeObserver(() => resizeCanvas()).observe(els.stage);
         else window.addEventListener('resize', resizeCanvas);
-        document.fonts?.ready.then(fitAllStatValues);
+        document.fonts?.ready.then(() => { fitAllStatValues(); markDirty(); });
+        document.fonts?.addEventListener?.('loadingdone', markDirty);
+        watchDevicePixelRatio();
       }
 
       // 点击舞台 / 空格：对局中是“放置方块”；结算之后是“立刻再来一局”（留一点缓冲，避免连点误触）。
@@ -1263,6 +1278,7 @@
       function setPaused(paused, note = '') {
         if (state.over && paused) return;
         state.paused = paused;
+        markDirty();
         els.stagePause.hidden = !paused;
         els.pause.classList.toggle('is-paused', paused);
         els.pause.setAttribute('aria-label', paused ? '继续' : '暂停');
@@ -1637,7 +1653,7 @@
         $('[data-action="confirm"]', els.modal).addEventListener('click', () => {
           bestScores = normalizeBest({});
           state.startBest = 0; state.recordNotified = state.score > 0;
-          saveBest(); updateStats(); closeModal(); showToast('最佳成绩已清除');
+          saveBest(); saveGame(); updateStats(); closeModal(); showToast('最佳成绩已清除');
         });
       }
 
@@ -1784,20 +1800,32 @@
       function resizeCanvas() {
         const cssW = els.stage.clientWidth, cssH = els.stage.clientHeight;
         if (!cssW || !cssH) return;
-        view.dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+        // 上限 2：2.5 倍像素的收益肉眼难辨，却多出 56% 的填充开销。
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const pw = Math.round(cssW * dpr), ph = Math.round(cssH * dpr);
+        view.dpr = dpr;
         view.cssW = cssW; view.cssH = cssH;
         view.hh = cssH * W / cssW;
-        els.canvas.width = Math.round(cssW * view.dpr);
-        els.canvas.height = Math.round(cssH * view.dpr);
+        // 赋值 width/height 会清空并重建画布后备缓冲；尺寸没变就不要碰。
+        if (els.canvas.width !== pw) els.canvas.width = pw;
+        if (els.canvas.height !== ph) els.canvas.height = ph;
         snapCamera();
+        markDirty();
+      }
+
+      // 窗口在不同 DPR 的显示器之间移动时 CSS 尺寸不变，ResizeObserver 不会触发，画面会发糊。
+      function watchDevicePixelRatio() {
+        if (typeof matchMedia !== 'function') return;
+        const query = matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+        if (!query.addEventListener) return;
+        query.addEventListener('change', () => { resizeCanvas(); watchDevicePixelRatio(); }, { once: true });
       }
 
       function cameraTargets() {
         const n = state.blocks.length;
         const top = topBlock();
         if (state.over) {
-          let minL = Infinity, maxR = -Infinity;
-          for (const b of state.blocks) { minL = Math.min(minL, b.x - b.w / 2); maxR = Math.max(maxR, b.x + b.w / 2); }
+          const { minL, maxR } = towerBounds();
           const towerH = n * BH;
           const zoom = clamp(Math.min((view.hh - 190) / (towerH + BH), (W - 60) / Math.max(1, maxR - minL)), .14, 1);
           return { x: (minL + maxR) / 2, y: -46 / zoom, zoom };
@@ -1805,11 +1833,23 @@
         return { x: top.x, y: Math.max(-GROUND_MARGIN, (n + .5) * BH - .62 * view.hh), zoom: 1 };
       }
 
+      // 结算后每帧都要用到塔的左右边界；塔不再变化，没必要每帧遍历全部方块。
+      function towerBounds() {
+        const blocks = state.blocks;
+        if (boundsCache.blocks !== blocks || boundsCache.n !== blocks.length) {
+          let minL = Infinity, maxR = -Infinity;
+          for (const b of blocks) { minL = Math.min(minL, b.x - b.w / 2); maxR = Math.max(maxR, b.x + b.w / 2); }
+          boundsCache = { blocks, n: blocks.length, minL, maxR };
+        }
+        return boundsCache;
+      }
+
       function snapCamera() {
         if (!state.blocks.length) return;
         const t = cameraTargets();
         cam.x = t.x; cam.y = t.y; cam.zoom = t.zoom;
         skyT = clamp(floorsOf() / 70, 0, 1);
+        markDirty();
       }
 
       function updateWorld(dt) {
@@ -1823,17 +1863,28 @@
           else if (cur.x <= lo) { cur.x = lo; cur.dir = 1; }
         }
         landT += dt; flashT += dt;
-        for (const p of pieces) {
+        // 原地压缩数组，避免每帧 filter 产生新数组（GC 抖动）。
+        let kept = 0;
+        for (let i = 0; i < pieces.length; i++) {
+          const p = pieces[i];
           p.life += dt; p.vy -= 980 * dt; p.y += p.vy * dt; p.x += p.vx * dt; p.rot += p.vr * dt;
+          if (p.life < 2.2) pieces[kept++] = p;
         }
-        pieces = pieces.filter(p => p.life < 2.2);
-        for (const r of rings) r.t += dt;
-        rings = rings.filter(r => r.t < .55);
+        pieces.length = kept;
+        kept = 0;
+        for (let i = 0; i < rings.length; i++) {
+          const r = rings[i];
+          r.t += dt;
+          if (r.t < .55) rings[kept++] = r;
+        }
+        rings.length = kept;
         const t = cameraTargets();
         const k = prefersReducedMotion() ? 1 : 1 - Math.exp(-dt * (state.over ? 3.2 : 6.5));
         cam.x += (t.x - cam.x) * k; cam.y += (t.y - cam.y) * k; cam.zoom += (t.zoom - cam.zoom) * k;
         const skyTarget = clamp(floorsOf() / 70, 0, 1);
         skyT += (skyTarget - skyT) * (prefersReducedMotion() ? 1 : 1 - Math.exp(-dt * 2.2));
+        camSettled = Math.abs(t.x - cam.x) < .02 && Math.abs(t.y - cam.y) < .02
+          && Math.abs(t.zoom - cam.zoom) < .0005 && Math.abs(skyTarget - skyT) < .002;
       }
 
       const sx = x => (x - cam.x) * cam.zoom + W / 2;
@@ -1852,8 +1903,15 @@
 
       function blockHue(i) { return wrapHue(pal.h + 46 * Math.sin(i * .17)); }
       function blockColor(i, lift = 0) {
-        const s = Math.min(88, pal.s * .9 + 6);
-        return `hsl(${blockHue(i).toFixed(1)} ${s}% ${(pal.dark ? 67 : 61) + lift}%)`;
+        // 每帧每块都要取色；字符串拼接 + toFixed 的开销可观，按 (层号, 提亮) 缓存，配色变化时清空。
+        const key = lift ? `${i}|${lift}` : i;
+        let color = colorCache.get(key);
+        if (color === undefined) {
+          const s = Math.min(88, pal.s * .9 + 6);
+          color = `hsl(${blockHue(i).toFixed(1)} ${s}% ${(pal.dark ? 67 : 61) + lift}%)`;
+          colorCache.set(key, color);
+        }
+        return color;
       }
 
       // 在屏幕逻辑坐标中画一块圆角方块：cx / cy 是中心，h 是已经乘过缩放的高度。
@@ -1863,10 +1921,21 @@
         ctx.save();
         if (opts.alpha !== undefined) ctx.globalAlpha = opts.alpha;
         if (opts.rot) { ctx.translate(cx, cy); ctx.rotate(opts.rot); ctx.translate(-cx, -cy); }
-        if (opts.glow) { ctx.shadowColor = opts.glow; ctx.shadowBlur = 22 * z; ctx.shadowOffsetY = 4 * z; }
+        if (opts.glowHue !== undefined) {
+          // canvas 的 shadowBlur / shadowOffset 以设备像素计、不随 setTransform 缩放：
+          // 光晕大小会随 DPR 变化，且高 DPR 下模糊开销暴涨。改为几层由大到小的半透明圆角矩形叠加，
+          // 视觉接近高斯光晕，大小只取决于舞台逻辑坐标，开销是常数。
+          ctx.fillStyle = `hsl(${opts.glowHue.toFixed(0)} 90% 60%)`;
+          const base = (opts.alpha !== undefined ? opts.alpha : 1) * opts.glowAlpha * .12;
+          for (let layer = 4; layer >= 1; layer--) {
+            const g = layer * 4.5 * z;
+            ctx.globalAlpha = base;
+            rr(x - g, y - g + 3 * z, w + 2 * g, h + 2 * g, 7 * z + g); ctx.fill();
+          }
+          ctx.globalAlpha = opts.alpha !== undefined ? opts.alpha : 1;
+        }
         ctx.fillStyle = color;
         rr(x, y, w, h, 7 * z); ctx.fill();
-        ctx.shadowColor = 'transparent'; ctx.shadowBlur = 0; ctx.shadowOffsetY = 0;
         ctx.clip();
         ctx.fillStyle = 'rgba(255,255,255,.26)';
         ctx.fillRect(x, y, w, Math.min(h, 6.5 * z));
@@ -1903,10 +1972,24 @@
         const k = els.canvas.width / W;
         ctx.setTransform(k, 0, 0, k, 0, 0);
         const hh = view.hh, z = cam.zoom, e = smooth(skyT);
-        const sky = skyPalette(skyT);
-        const g = ctx.createLinearGradient(0, 0, 0, hh);
-        g.addColorStop(0, sky.top); g.addColorStop(1, sky.bottom);
-        ctx.fillStyle = g; ctx.fillRect(0, 0, W, hh);
+        // 天空渐变、日/月光晕与颜色字符串只随 (高度, 配色, 舞台高度) 变化：量化后缓存，
+        // 不再每帧创建 CanvasGradient 与拼接 hsl 字符串。
+        const q = Math.round(skyT * 240);
+        const skyKey = `${q}|${pal.h}|${pal.dark ? 1 : 0}|${hh.toFixed(2)}`;
+        if (skyCache.key !== skyKey) {
+          const qt = q / 240, qe = smooth(qt);
+          const sky = skyPalette(qt);
+          const g = ctx.createLinearGradient(0, 0, 0, hh);
+          g.addColorStop(0, sky.top); g.addColorStop(1, sky.bottom);
+          const bx = W * .79, by = Math.max(70, hh * .2);
+          const sunH = 44, sunS = lerp(100, 24, qe), sunL = lerp(pal.dark ? 66 : 74, 90, qe);
+          const halo = ctx.createRadialGradient(bx, by, 6, bx, by, 80);
+          halo.addColorStop(0, `hsla(${sunH} ${sunS}% ${sunL}% / ${pal.dark ? .25 : .5})`);
+          halo.addColorStop(1, `hsla(${sunH} ${sunS}% ${sunL}% / 0)`);
+          skyCache.key = skyKey; skyCache.sky = g; skyCache.halo = halo;
+          skyCache.sun = `hsl(${sunH} ${sunS}% ${sunL}%)`; skyCache.bx = bx; skyCache.by = by;
+        }
+        ctx.fillStyle = skyCache.sky; ctx.fillRect(0, 0, W, hh);
 
         // 星星：高度越高越明显
         const starAlpha = smooth(clamp((skyT - .12) / .6, 0, 1)) * (pal.dark ? 1 : .9);
@@ -1914,20 +1997,18 @@
           ctx.fillStyle = '#fff';
           for (const s of stars) {
             const tw = .55 + .45 * Math.sin(clock * s.tw + s.x * 20);
-            ctx.globalAlpha = starAlpha * tw;
+            const a = starAlpha * tw;
+            if (a < .02) continue;
+            ctx.globalAlpha = a;
             ctx.beginPath(); ctx.arc(s.x * W, s.y * hh * .9, s.r, 0, Math.PI * 2); ctx.fill();
           }
           ctx.globalAlpha = 1;
         }
 
         // 日 / 月：一颗随高度从暖黄渐变为淡月白的天体
-        const bx = W * .79, by = Math.max(70, hh * .2);
-        const sunH = 44, sunS = lerp(100, 24, e), sunL = lerp(pal.dark ? 66 : 74, 90, e);
-        const halo = ctx.createRadialGradient(bx, by, 6, bx, by, 80);
-        halo.addColorStop(0, `hsla(${sunH} ${sunS}% ${sunL}% / ${pal.dark ? .25 : .5})`);
-        halo.addColorStop(1, `hsla(${sunH} ${sunS}% ${sunL}% / 0)`);
-        ctx.fillStyle = halo; ctx.fillRect(bx - 90, by - 90, 180, 180);
-        ctx.fillStyle = `hsl(${sunH} ${sunS}% ${sunL}%)`;
+        const bx = skyCache.bx, by = skyCache.by;
+        ctx.fillStyle = skyCache.halo; ctx.fillRect(bx - 90, by - 90, 180, 180);
+        ctx.fillStyle = skyCache.sun;
         ctx.beginPath(); ctx.arc(bx, by, 21, 0, Math.PI * 2); ctx.fill();
 
         // 云：圆角胶囊 + 两个凸起，视差较慢，越高越淡
@@ -2002,7 +2083,7 @@
         // 正在滑动的方块
         if (cur) {
           const idx = state.blocks.length;
-          drawBlockAt(cur.x, cur.w, idx * BH, idx, { glow: `hsla(${blockHue(idx).toFixed(0)} 90% 60% / ${pal.dark ? .55 : .38})` });
+          drawBlockAt(cur.x, cur.w, idx * BH, idx, { glowHue: blockHue(idx), glowAlpha: pal.dark ? .55 : .38 });
         }
       }
 
@@ -2035,7 +2116,9 @@
           ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(W, gy); ctx.stroke(); ctx.setLineDash([]);
           const label = `目标 ${config.goal} 层`;
           ctx.font = `900 ${Math.max(10, 13 * z)}px ${fontFamily}`;
-          const tw = ctx.measureText(label).width + 22;
+          const labelKey = `${ctx.font}|${label}`;
+          if (labelCache.key !== labelKey) { labelCache.key = labelKey; labelCache.width = ctx.measureText(label).width; }
+          const tw = labelCache.width + 22;
           ctx.fillStyle = col; rr(W - tw - 12, gy - 12 * z - 4, tw, 24 * z + 2, 12 * z); ctx.fill();
           ctx.fillStyle = pal.dark ? `hsl(${pal.h} 50% 16%)` : '#fff'; ctx.textAlign = 'center';
           ctx.fillText(label, W - tw / 2 - 12, gy - 3 * z + 1);
@@ -2061,13 +2144,27 @@
       }
 
       let lastFrame = 0;
+      // 只剩背景氛围动画（云飘、星闪）而没有任何游戏内运动：结算 / 弹窗打开且镜头已收敛。
+      function isAmbientOnly() {
+        return (state.over || !els.modalLayer.hidden) && camSettled
+          && !pieces.length && !rings.length && landT > .3 && flashT > .4;
+      }
       function frame(ts) {
         requestAnimationFrame(frame);
-        const dt = Math.min(.05, (ts - lastFrame) / 1000 || 0);
-        lastFrame = ts;
         if (!view.cssW) resizeCanvas();
+        // 暂停：世界与时钟都冻结，画面不会变化——不再每帧重画（更不必每帧重算 backdrop-filter 模糊）。
+        if (state.paused) {
+          lastFrame = ts;
+          if (needsDraw && view.cssW) { draw(); needsDraw = false; }
+          return;
+        }
+        // 弹窗 / 结算界面背后只有氛围动画，降到约 30fps，省电且不影响观感。
+        if (!needsDraw && isAmbientOnly() && ts - lastDraw < 32) return;
+        const dt = Math.min(.05, (ts - lastFrame) / 1000 || 0);
+        lastFrame = ts; lastDraw = ts;
         updateWorld(dt);
         draw();
+        needsDraw = false;
       }
 
       // ===== 音效（Web Audio 合成，不含任何音频文件）=====
