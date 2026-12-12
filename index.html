@@ -2115,13 +2115,17 @@
           ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.setLineDash([9, 7]);
           ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(W, gy); ctx.stroke(); ctx.setLineDash([]);
           const label = `目标 ${config.goal} 层`;
-          ctx.font = `900 ${Math.max(10, 13 * z)}px ${fontFamily}`;
+          // 标签尺寸由字号决定，而不是直接乘以镜头缩放：结算纵览时 zoom 会降到 ~0.14，
+          // 字号有 10px 下限而胶囊高度却跟着缩成几像素，标签就会被压扁。
+          const fs = Math.max(10, 13 * z);
+          ctx.font = `900 ${fs}px ${fontFamily}`;
           const labelKey = `${ctx.font}|${label}`;
           if (labelCache.key !== labelKey) { labelCache.key = labelKey; labelCache.width = ctx.measureText(label).width; }
           const tw = labelCache.width + 22;
-          ctx.fillStyle = col; rr(W - tw - 12, gy - 12 * z - 4, tw, 24 * z + 2, 12 * z); ctx.fill();
+          const th = Math.round(fs * 24 / 13 + 2), cy = gy - 3;
+          ctx.fillStyle = col; rr(W - tw - 12, cy - th / 2, tw, th, th / 2); ctx.fill();
           ctx.fillStyle = pal.dark ? `hsl(${pal.h} 50% 16%)` : '#fff'; ctx.textAlign = 'center';
-          ctx.fillText(label, W - tw / 2 - 12, gy - 3 * z + 1);
+          ctx.fillText(label, W - tw / 2 - 12, cy + 1);
         }
         ctx.restore();
       }
